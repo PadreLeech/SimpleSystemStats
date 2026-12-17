@@ -115,8 +115,13 @@ class _NvmlMemory(ctypes.Structure):
                 ("used", ctypes.c_ulonglong)]
 
 
+class _NvmlUtilization(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint),
+                ("memory", ctypes.c_uint)]
+
+
 class Gpu:
-    """First NVIDIA GPU via nvml.dll: temperature, core clock, VRAM."""
+    """First NVIDIA GPU via nvml.dll: usage, temperature, core clock, VRAM."""
 
     NVML_TEMPERATURE_GPU = 0
     NVML_CLOCK_GRAPHICS = 0
@@ -143,16 +148,17 @@ class Gpu:
         self.ok = True
 
     def read(self):
-        """Return (temp_c, core_mhz, vram_used_bytes, vram_total_bytes) or None."""
+        """Return (usage_pct, temp_c, core_mhz, vram_used_bytes, vram_total_bytes) or None."""
         if not self.ok:
             return None
-        t, clk, mem = ctypes.c_uint(), ctypes.c_uint(), _NvmlMemory()
+        t, clk, mem, util = ctypes.c_uint(), ctypes.c_uint(), _NvmlMemory(), _NvmlUtilization()
         n = self.nvml
-        if (n.nvmlDeviceGetTemperature(self.handle, self.NVML_TEMPERATURE_GPU, ctypes.byref(t))
+        if (n.nvmlDeviceGetUtilizationRates(self.handle, ctypes.byref(util))
+                or n.nvmlDeviceGetTemperature(self.handle, self.NVML_TEMPERATURE_GPU, ctypes.byref(t))
                 or n.nvmlDeviceGetClockInfo(self.handle, self.NVML_CLOCK_GRAPHICS, ctypes.byref(clk))
                 or n.nvmlDeviceGetMemoryInfo(self.handle, ctypes.byref(mem))):
             return None
-        return t.value, clk.value, mem.used, mem.total
+        return util.gpu, t.value, clk.value, mem.used, mem.total
 
 
 # ---------- UI ----------
@@ -163,7 +169,7 @@ GB = 1024 ** 3
 LAYOUT = [
     ("CPU", [("use", "Usage"), ("mhz", "Speed"), ("tmp", "Temp")]),
     ("MEMORY", [("ram", "RAM")]),
-    ("GPU", [("gtmp", "Temp"), ("gmhz", "Speed"), ("vram", "VRAM")]),
+    ("GPU", [("guse", "Usage"), ("gtmp", "Temp"), ("gmhz", "Speed"), ("vram", "VRAM")]),
 ]
 
 
@@ -270,10 +276,11 @@ class Meter:
 
         g = self.gpu.read()
         if g is None:
-            for key in ("gtmp", "gmhz", "vram"):
+            for key in ("guse", "gtmp", "gmhz", "vram"):
                 self._set(key, "n/a", 0, DIM)
         else:
-            gt, gmhz, used, total = g
+            guse, gt, gmhz, used, total = g
+            self._set("guse", f"{guse}%", guse / 100, self._grade(guse, 60, 85))
             self._set("gtmp", f"{gt} °C", gt / 100, self._grade(gt, 75, 85))
             self._set("gmhz", f"{gmhz} MHz", gmhz / (self.gpu.max_mhz or 2100), GPU_ACCENT)
             pct = 100 * used / total if total else 0
