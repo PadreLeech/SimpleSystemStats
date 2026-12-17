@@ -317,18 +317,52 @@ def gpu_rank(g):
 
 # ---------- tray icon ----------
 
-def make_icon(path=ICON_FILE):
-    """Draw a small bar-chart icon once and keep it next to the script."""
-    if os.path.exists(path):
-        return path
+ICON_VERSION = "tach-1"  # bump to redraw meter.ico after changing draw_icon()
+
+
+def draw_icon(size=256):
+    """A car tachometer: dark dial, white sweep with ticks, red line, orange needle."""
+    import math
     from PIL import Image, ImageDraw
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle((2, 2, 62, 62), 12, fill=BG)
-    for i, (h, col) in enumerate([(26, OK), (40, ACCENT), (18, WARN), (48, GPU_ACCENT)]):
-        x = 10 + i * 12
-        d.rectangle((x, 54 - h, x + 8, 54), fill=col)
-    img.save(path, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64)])
+    u = size / 64  # design on a 64-unit grid
+    c = size / 2
+
+    d.ellipse((2 * u, 2 * u, 62 * u, 62 * u), fill="#0e1014", outline="#c9ced8", width=round(3 * u))
+
+    # Dial sweep: 135 deg (lower left) clockwise to 405 deg (lower right); last stretch is the red line.
+    box = (11 * u, 11 * u, 53 * u, 53 * u)
+    d.arc(box, 135, 352, fill="#e6e8ee", width=round(5 * u))
+    d.arc(box, 355, 405, fill=HOT, width=round(5 * u))
+
+    def polar(deg, r):
+        a = math.radians(deg)
+        return c + r * u * math.cos(a), c + r * u * math.sin(a)
+
+    for i in range(7):  # major ticks: 0..6 (x1000 rpm)
+        deg = 135 + i * 45
+        d.line((polar(deg, 16.5), polar(deg, 12)), fill=HOT if i == 6 else "#e6e8ee", width=round(2.5 * u))
+
+    # Needle at about 70% of the sweep, with a hub.
+    tip, tail = polar(320, 22), polar(140, 5)
+    d.line((tail, tip), fill="#ff8a1f", width=round(4 * u))
+    d.ellipse((c - 5 * u, c - 5 * u, c + 5 * u, c + 5 * u), fill="#ff8a1f")
+    d.ellipse((c - 2.2 * u, c - 2.2 * u, c + 2.2 * u, c + 2.2 * u), fill="#0e1014")
+    return img
+
+
+def make_icon(path=ICON_FILE):
+    """Write meter.ico next to the script (redrawn when ICON_VERSION changes)."""
+    stamp = path + ".version"
+    try:
+        if os.path.exists(path) and open(stamp).read() == ICON_VERSION:
+            return path
+    except OSError:
+        pass
+    draw_icon().save(path, sizes=[(16, 16), (20, 20), (24, 24), (32, 32), (48, 48), (64, 64), (256, 256)])
+    with open(stamp, "w") as f:
+        f.write(ICON_VERSION)
     return path
 
 
