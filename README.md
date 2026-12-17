@@ -10,11 +10,17 @@ Drag to move, right-click for *Always on top* / *Exit*. Position is remembered.
 
 ## Run
 
+Needs Python 3 on Windows. Install the dependencies once:
+
+```powershell
+pip install -r requirements.txt
+```
+
+Then start it:
+
 ```powershell
 pythonw cpu_meter.pyw
 ```
-
-Needs Python 3 with `psutil` and `pywin32`.
 
 ## Sources
 
