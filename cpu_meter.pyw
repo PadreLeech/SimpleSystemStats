@@ -3,8 +3,9 @@
 CPU usage and speed come from Windows performance counters (same source as
 Task Manager). CPU temperature comes from LibreHardwareMonitor (web server or
 WMI) when it is running, otherwise from the ACPI thermal zone if the board
-exposes one. Memory and network come from psutil. GPU readings come from
-NVIDIA's nvml.dll, which is installed with the driver.
+exposes one. Memory and network come from psutil. NVIDIA GPUs are read from
+nvml.dll (installed with the driver); other GPUs, onboard graphics included,
+from LibreHardwareMonitor. Right-click > GPU picks which one is shown.
 
 Drag to move. Right-click for options (what to show, minimize to the taskbar
 or system tray). Position and choices are remembered.
@@ -160,45 +161,158 @@ class _NvmlUtilization(ctypes.Structure):
                 ("memory", ctypes.c_uint)]
 
 
-class Gpu:
-    """First NVIDIA GPU via nvml.dll: usage, temperature, core clock, VRAM."""
+def _num(text):
+    """'55.0 °C' -> 55.0"""
+    try:
+        return float(str(text).split()[0].replace(",", "."))
+    except (ValueError, IndexError):
+        return None
+
+
+def lhm_data():
+    """LibreHardwareMonitor's sensor tree, or None if its web server isn't running."""
+    try:
+        with urllib.request.urlopen(Temperature.WEB_URL, timeout=0.5) as r:
+            return json.load(r)
+    except Exception:
+        return None
+
+
+def _walk(node):
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        yield n
+        stack.extend(n.get("Children", []))
+
+
+def _short_gpu_name(name):
+    for prefix in ("NVIDIA GeForce ", "NVIDIA ", "AMD Radeon ", "AMD ", "Intel(R) ", "Intel "):
+        if name.startswith(prefix):
+            return name[len(prefix):]
+    return name
+
+
+class NvidiaGpu:
+    """One NVIDIA GPU via nvml.dll (installed with the driver)."""
 
     NVML_TEMPERATURE_GPU = 0
     NVML_CLOCK_GRAPHICS = 0
 
-    def __init__(self):
-        self.ok = False
-        self.max_mhz = 0
-        try:
-            self.nvml = ctypes.WinDLL("nvml.dll")
-        except OSError:
-            path = os.path.expandvars(r"%ProgramFiles%\NVIDIA Corporation\NVSMI\nvml.dll")
-            try:
-                self.nvml = ctypes.WinDLL(path)
-            except OSError:
-                return
-        if self.nvml.nvmlInit_v2() != 0:
-            return
+    def __init__(self, nvml, index):
+        self.nvml = nvml
         self.handle = ctypes.c_void_p()
-        if self.nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(self.handle)) != 0:
-            return
+        if nvml.nvmlDeviceGetHandleByIndex_v2(index, ctypes.byref(self.handle)) != 0:
+            raise OSError("no such GPU")
+        buf = ctypes.create_string_buffer(96)
+        nvml.nvmlDeviceGetName(self.handle, buf, 96)
+        self.name = buf.value.decode(errors="replace") or f"NVIDIA GPU {index}"
+        self.key = f"nvidia:{index}:{self.name}"
         m = ctypes.c_uint()
-        if self.nvml.nvmlDeviceGetMaxClockInfo(self.handle, self.NVML_CLOCK_GRAPHICS, ctypes.byref(m)) == 0:
-            self.max_mhz = m.value
-        self.ok = True
+        nvml.nvmlDeviceGetMaxClockInfo(self.handle, self.NVML_CLOCK_GRAPHICS, ctypes.byref(m))
+        self.max_mhz = m.value
 
     def read(self):
-        """Return (usage_pct, temp_c, core_mhz, vram_used_bytes, vram_total_bytes) or None."""
-        if not self.ok:
+        """(usage %, temp °C, core MHz, VRAM used bytes, VRAM total bytes); any may be None."""
+        n, h = self.nvml, self.handle
+        util, t, clk, mem = _NvmlUtilization(), ctypes.c_uint(), ctypes.c_uint(), _NvmlMemory()
+        use = util.gpu if n.nvmlDeviceGetUtilizationRates(h, ctypes.byref(util)) == 0 else None
+        temp = t.value if n.nvmlDeviceGetTemperature(h, self.NVML_TEMPERATURE_GPU, ctypes.byref(t)) == 0 else None
+        mhz = clk.value if n.nvmlDeviceGetClockInfo(h, self.NVML_CLOCK_GRAPHICS, ctypes.byref(clk)) == 0 else None
+        ok = n.nvmlDeviceGetMemoryInfo(h, ctypes.byref(mem)) == 0
+        return use, temp, mhz, (mem.used if ok else None), (mem.total if ok else None)
+
+
+def nvidia_gpus():
+    nvml = None
+    for path in ("nvml.dll", os.path.expandvars(r"%ProgramFiles%\NVIDIA Corporation\NVSMI\nvml.dll")):
+        try:
+            nvml = ctypes.WinDLL(path)
+            break
+        except OSError:
+            pass
+    if nvml is None or nvml.nvmlInit_v2() != 0:
+        return []
+    count = ctypes.c_uint()
+    if nvml.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0:
+        return []
+    gpus = []
+    for i in range(count.value):
+        try:
+            gpus.append(NvidiaGpu(nvml, i))
+        except OSError:
+            pass
+    return gpus
+
+
+class LhmGpu:
+    """Any GPU LibreHardwareMonitor sees (AMD, Intel, onboard graphics), via its web server."""
+
+    def __init__(self, hw_id, name):
+        self.hw_id, self.name = hw_id, name
+        self.key = f"lhm:{hw_id}:{name}"
+        self.max_mhz = 0
+
+    def read(self):
+        data = lhm_data()
+        if data is None:
             return None
-        t, clk, mem, util = ctypes.c_uint(), ctypes.c_uint(), _NvmlMemory(), _NvmlUtilization()
-        n = self.nvml
-        if (n.nvmlDeviceGetUtilizationRates(self.handle, ctypes.byref(util))
-                or n.nvmlDeviceGetTemperature(self.handle, self.NVML_TEMPERATURE_GPU, ctypes.byref(t))
-                or n.nvmlDeviceGetClockInfo(self.handle, self.NVML_CLOCK_GRAPHICS, ctypes.byref(clk))
-                or n.nvmlDeviceGetMemoryInfo(self.handle, ctypes.byref(mem))):
+        hw = next((n for n in _walk(data) if n.get("HardwareId") == self.hw_id), None)
+        if hw is None:
             return None
-        return util.gpu, t.value, clk.value, mem.used, mem.total
+        s = {}
+        for n in _walk(hw):
+            if "SensorId" in n:
+                s.setdefault((n.get("Type"), n.get("Text")), n)
+
+        def val(*keys):
+            for k in keys:
+                if k in s and _num(s[k].get("Value")) is not None:
+                    return _num(s[k].get("Value"))
+            return None
+
+        use = val(("Load", "GPU Core"), ("Load", "D3D 3D"))
+        temp = val(("Temperature", "GPU Core"), ("Temperature", "GPU VR SoC"))
+        if temp is None:
+            temps = [_num(n.get("Value")) for (typ, _), n in s.items() if typ == "Temperature"]
+            temp = max((t for t in temps if t is not None), default=None)
+        mhz = val(("Clock", "GPU Core"))
+        if ("Clock", "GPU Core") in s:
+            self.max_mhz = max(self.max_mhz, _num(s[("Clock", "GPU Core")].get("Max")) or 0)
+        used = val(("SmallData", "GPU Memory Used"), ("SmallData", "D3D Dedicated Memory Used"),
+                   ("SmallData", "D3D Shared Memory Used"))
+        total = val(("SmallData", "GPU Memory Total"))
+        mb = 1024 ** 2
+        return (None if use is None else round(use), None if temp is None else round(temp),
+                None if mhz is None else round(mhz),
+                None if used is None else used * mb, None if total is None else total * mb)
+
+
+def find_gpus():
+    """NVIDIA cards first (read directly), then other GPUs from LibreHardwareMonitor.
+    Onboard graphics go last so a discrete card is the default."""
+    gpus = nvidia_gpus()
+    have_nvml = bool(gpus)
+    data = lhm_data()
+    if data:
+        for n in _walk(data):
+            hw = str(n.get("HardwareId", ""))
+            if not hw.startswith("/gpu"):
+                continue
+            if have_nvml and hw.startswith("/gpu-nvidia"):
+                continue  # already read directly via nvml.dll
+            gpus.append(LhmGpu(hw, n.get("Text") or hw))
+    return sorted(gpus, key=gpu_rank)
+
+
+def gpu_rank(g):
+    """Discrete before onboard; NVIDIA (read directly) before others."""
+    name = g.name.lower()
+    hw = getattr(g, "hw_id", "")
+    discrete = "arc" in name or "radeon rx" in name or "radeon pro" in name
+    onboard = not discrete and ("integrated" in hw or "intel" in name
+                                or name.endswith(" graphics") or "vega" in name)
+    return (1 if onboard else 0, 0 if isinstance(g, NvidiaGpu) else 1)
 
 
 # ---------- tray icon ----------
@@ -346,7 +460,8 @@ class Meter:
         self.root = root
         self.counters = Counters()
         self.temp = Temperature()
-        self.gpu = Gpu()
+        self.gpus = find_gpus()
+        self.gpu = None
         self.history = [0.0] * self.HIST
         self.max_mhz_seen = self.counters.base_mhz * 1.45 or 5000
         self.tick = 0
@@ -363,6 +478,9 @@ class Meter:
         self.topmost = tk.BooleanVar(value=state.get("topmost", True))
         self.min_target = tk.StringVar(value=state.get("min_target", "tray"))
         self.pos = (state.get("x", 40), state.get("y", 40))
+        self.wanted_gpu = state.get("gpu")
+        self.gpu_choice = tk.StringVar()
+        self._select_gpu(self.wanted_gpu)
 
         self.icon_path = make_icon()
         root.iconbitmap(default=self.icon_path)
@@ -430,8 +548,8 @@ class Meter:
 
         if "MEMORY" in self.badges:
             c.itemconfigure(self.badges["MEMORY"], text=f"{psutil.virtual_memory().total / GB:.0f} GB")
-        if "GPU" in self.badges and self.gpu.ok:
-            c.itemconfigure(self.badges["GPU"], text=self._gpu_name())
+        if "GPU" in self.badges and self.gpu:
+            c.itemconfigure(self.badges["GPU"], text=_short_gpu_name(self.gpu.name))
         self._show_temp_badge()
 
     def _make_row(self, key, label, y0):
@@ -453,6 +571,10 @@ class Meter:
         show.add_separator()
         show.add_command(label="Show everything", command=lambda: self._set_all(True))
         self.menu.add_cascade(label="Show", menu=show)
+
+        self.gpu_menu = tk.Menu(self.menu, tearoff=0)
+        self._fill_gpu_menu()
+        self.menu.add_cascade(label="GPU", menu=self.gpu_menu)
 
         target = tk.Menu(self.menu, tearoff=0)
         target.add_radiobutton(label="System tray", value="tray", variable=self.min_target,
@@ -478,11 +600,40 @@ class Meter:
             var.set(value)
         self._on_show_change()
 
-    def _gpu_name(self):
-        buf = ctypes.create_string_buffer(96)
-        if self.gpu.nvml.nvmlDeviceGetName(self.gpu.handle, buf, 96) == 0:
-            return buf.value.decode(errors="replace").replace("NVIDIA GeForce ", "")
-        return ""
+    # --- GPU choice ---
+    def _select_gpu(self, key):
+        """Use the GPU with this key, else the default (first in find_gpus order)."""
+        match = [g for g in self.gpus if g.key == key]
+        if not match and key:  # same card, different slot or source: match on name
+            name = key.split(":", 2)[-1]
+            match = [g for g in self.gpus if g.name == name]
+        self.gpu = (match or self.gpus or [None])[0]
+        self.gpu_choice.set(self.gpu.key if self.gpu else "")
+
+    def _fill_gpu_menu(self):
+        m = self.gpu_menu
+        m.delete(0, "end")
+        if not self.gpus:
+            m.add_command(label="No GPU found", state="disabled")
+        for g in self.gpus:
+            source = "" if isinstance(g, NvidiaGpu) else "  (via LibreHardwareMonitor)"
+            m.add_radiobutton(label=g.name + source, value=g.key, variable=self.gpu_choice,
+                              command=self._on_gpu_pick)
+        m.add_separator()
+        m.add_command(label="Refresh list", command=self._refresh_gpus)
+
+    def _on_gpu_pick(self):
+        self.wanted_gpu = self.gpu_choice.get()
+        self._select_gpu(self.wanted_gpu)
+        self.build()
+        self.update_now()
+        self._save_state()
+
+    def _refresh_gpus(self):
+        self.gpus = find_gpus()
+        self._select_gpu(self.wanted_gpu or (self.gpu.key if self.gpu else None))
+        self._fill_gpu_menu()
+        self.build()
 
     def _show_temp_badge(self):
         if "CPU" not in self.badges:
@@ -524,16 +675,31 @@ class Meter:
             self._set("ram", f"{vm.used / GB:.1f} / {vm.total / GB:.0f} GB", vm.percent / 100,
                       self._grade(vm.percent, 75, 90))
 
-        g = self.gpu.read() if (self.in_tray or any(k in self.rows for k in GPU_KEYS)) else None
-        if g is None:
-            for key in GPU_KEYS:
-                self._set(key, "n/a", 0, DIM)
+        # The chosen GPU may only show up once LibreHardwareMonitor is running: look again now and then.
+        if self.wanted_gpu and (not self.gpu or self.gpu.key != self.wanted_gpu) and self.tick % 15 == 7:
+            self._refresh_gpus()
+        want_gpu = self.in_tray or any(k in self.rows for k in GPU_KEYS)
+        g = self.gpu.read() if (self.gpu and want_gpu) else None
+        guse, gt, gmhz, used, total = g or (None,) * 5
+        na = lambda key: self._set(key, "n/a", 0, DIM)
+        if guse is None:
+            na("guse")
         else:
-            guse, gt, gmhz, used, total = g
             self._set("guse", f"{guse}%", guse / 100, self._grade(guse, 60, 85))
+        if gt is None:
+            na("gtmp")
+        else:
             self._set("gtmp", f"{gt} °C", gt / 100, self._grade(gt, 75, 85))
-            self._set("gmhz", f"{gmhz} MHz", gmhz / (self.gpu.max_mhz or 2100), GPU_ACCENT)
-            pct = 100 * used / total if total else 0
+        if gmhz is None:
+            na("gmhz")
+        else:
+            self._set("gmhz", f"{gmhz} MHz", gmhz / max(self.gpu.max_mhz, gmhz, 1), GPU_ACCENT)
+        if used is None:
+            na("vram")
+        elif not total:
+            self._set("vram", f"{used / GB:.1f} GB", 0, GPU_ACCENT)
+        else:
+            pct = 100 * used / total
             self._set("vram", f"{used / GB:.1f} / {total / GB:.0f} GB", pct / 100, self._grade(pct, 80, 95))
 
         down, up = self._net_rates()
@@ -545,8 +711,9 @@ class Meter:
 
         if self.in_tray:
             parts = [f"CPU {use:.0f}%" + (f" {t:.0f}°C" if t is not None else "")]
-            if g is not None:
-                parts.append(f"GPU {g[0]}% {g[1]}°C")
+            if guse is not None or gt is not None:
+                parts.append("GPU" + (f" {guse}%" if guse is not None else "")
+                             + (f" {gt}°C" if gt is not None else ""))
             parts.append(f"↓{fmt_rate(down)} ↑{fmt_rate(up)}")
             self.tray.set_tip("\n".join(parts))
 
@@ -673,6 +840,7 @@ class Meter:
                 json.dump({"x": self.pos[0], "y": self.pos[1],
                            "topmost": self.topmost.get(),
                            "min_target": self.min_target.get(),
+                           "gpu": self.wanted_gpu,
                            "hidden": [k for k, v in self.show.items() if not v.get()]}, f)
         except Exception:
             pass
