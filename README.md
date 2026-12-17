@@ -4,9 +4,16 @@ A small always-on-top Windows desktop meter showing:
 
 - **CPU**: usage %, effective clock speed (incl. boost), temperature, 60 s usage graph
 - **Memory**: RAM used / total
-- **GPU** (NVIDIA): temperature, core clock, VRAM used / total
+- **GPU** (NVIDIA): usage %, temperature, core clock, VRAM used / total
+- **Network**: download and upload speed (Mbps, like Task Manager)
 
-Drag to move, right-click for *Always on top* / *Exit*. Position is remembered.
+Drag to move. Right-click for:
+
+- **Show**: tick which readings you want; sections with nothing ticked disappear
+- **Minimize to system tray** / **Minimize to taskbar**, and which one the **—** button in the corner uses
+- **Always on top** and **Exit**
+
+In the tray, hover the icon for a quick CPU / GPU / network summary; click it to bring the meter back, or right-click it to exit. Position and choices are remembered.
 
 ## Run
 
@@ -27,3 +34,4 @@ pythonw cpu_meter.pyw
 - CPU usage/speed: Windows performance counters (same as Task Manager)
 - CPU temperature: [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor), which must be running as administrator. The meter reads its web server at `http://127.0.0.1:8085/data.json` (turn on *Options → Remote Web Server → Run*), or its WMI feed in older versions, and falls back to the ACPI thermal zone if the board exposes one.
 - GPU: `nvml.dll`, installed with the NVIDIA driver
+- Memory and network: `psutil`
