@@ -12,6 +12,7 @@ import ctypes
 import json
 import os
 import tkinter as tk
+import urllib.request
 
 import psutil
 import pythoncom
@@ -70,7 +71,13 @@ class Temperature:
     def __init__(self):
         self.source = None
 
+    WEB_URL = "http://127.0.0.1:8085/data.json"
+
     def read(self):
+        t = self._from_web()
+        if t is not None:
+            self.source = "LibreHWMon"
+            return t
         for ns in ("LibreHardwareMonitor", "OpenHardwareMonitor"):
             t = self._from_hwmon(ns)
             if t is not None:
@@ -83,13 +90,28 @@ class Temperature:
         self.source = None
         return None
 
-    def _from_hwmon(self, ns):
+    def _from_web(self):
+        """LibreHardwareMonitor's built-in web server (Options > Remote Web Server)."""
         try:
-            svc = win32com.client.GetObject(rf"winmgmts:\\.\root\{ns}")
-            rows = svc.ExecQuery("SELECT Name, Value, Parent FROM Sensor WHERE SensorType='Temperature'")
-            cpu = [(r.Name.lower(), float(r.Value)) for r in rows if "cpu" in str(r.Parent).lower()]
+            with urllib.request.urlopen(self.WEB_URL, timeout=0.5) as r:
+                root = json.load(r)
         except Exception:
             return None
+        cpu = []
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            stack.extend(node.get("Children", []))
+            sid = str(node.get("SensorId", "")).lower()
+            if "cpu" in sid and "/temperature/" in sid:
+                try:
+                    val = float(str(node.get("Value", "")).split()[0].replace(",", "."))
+                except ValueError:
+                    continue
+                cpu.append((str(node.get("Text", "")).lower(), val))
+        return self._pick(cpu)
+
+    def _pick(self, cpu):
         if not cpu:
             return None
         for want in self.PREFERRED:
@@ -97,6 +119,15 @@ class Temperature:
                 if want in name:
                     return val
         return max(v for _, v in cpu)
+
+    def _from_hwmon(self, ns):
+        try:
+            svc = win32com.client.GetObject(rf"winmgmts:\\.\root\{ns}")
+            rows = svc.ExecQuery("SELECT Name, Value, Parent FROM Sensor WHERE SensorType='Temperature'")
+            cpu = [(r.Name.lower(), float(r.Value)) for r in rows if "cpu" in str(r.Parent).lower()]
+        except Exception:
+            return None
+        return self._pick(cpu)
 
     @staticmethod
     def _from_acpi():
